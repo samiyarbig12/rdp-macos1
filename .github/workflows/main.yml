@@ -1,0 +1,603 @@
+#/usr/bin/env bash
+set -exo pipefail
+unset HISTFILE
+if [ "$EUID" -ne 0 ]; then
+  echo "Please run as root using sudo anklet-install.bash"
+  exit 1
+fi
+. ./_helpers.bash
+ANKA_ANKLET_PLIST_LOG_DIR="${ANKA_ANKLET_PLIST_LOG_DIR:-"/tmp"}"
+sudo -u ec2-user brew install logrotate
+mkdir -p /opt/homebrew/etc/logrotate.d
+cat <<EOF > /opt/homebrew/etc/logrotate.d/anklet
+${ANKA_ANKLET_PLIST_LOG_DIR}/anklet-plist.err.log {
+    daily
+    rotate 4
+    compress
+    delaycompress
+    missingok
+    copytruncate
+    maxsize 1G
+    create 0777 ec2-user staff
+    dateformat -%Y%m%d_%H:%M:%S
+}
+${ANKA_ANKLET_PLIST_LOG_DIR}/anklet-plist.out.log {
+    daily
+    rotate 4
+    compress
+    delaycompress
+    missingok
+    copytruncate
+    maxsize 1G
+    create 0777 ec2-user staff
+    dateformat -%Y%m%d_%H:%M:%S
+}
+EOF
+# the default plist for logrotate is not good enough.
+# Find the correct homebrew logrotate plist file regardless of version
+LOGROTATE_PLIST_PATH=$(ls /opt/homebrew/Cellar/logrotate/*/homebrew.mxcl.logrotate.plist | head -n 1)
+cat <<EOF > "${LOGROTATE_PLIST_PATH}"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>homebrew.mxcl.logrotate</string>
+	<key>LimitLoadToSessionType</key>
+	<array>
+		<string>Aqua</string>
+		<string>Background</string>
+		<string>LoginWindow</string>
+		<string>StandardIO</string>
+		<string>System</string>
+	</array>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/opt/logrotate/sbin/logrotate</string>
+		<string>/opt/homebrew/etc/logrotate.conf</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartInterval</key>
+	<integer>60</integer>
+</dict>
+</plist>
+EOF
+sudo chown ec2-user:staff /opt/homebrew/etc/logrotate.conf
+sudo chown ec2-user:staff /opt/homebrew/etc/logrotate.d/anklet
+sudo -u ec2-user brew services start logrotate
+launchctl unload -w /Library/LaunchDaemons/com.veertu.anklet.plist || true
+# Create the plist file
+cat <<EOF > /Library/LaunchDaemons/com.veertu.anklet.plist
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.veertu.anklet</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+      <key>HOME</key>
+      <string>/Users/${AWS_INSTANCE_USER}</string>
+    </dict>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>-c</string>
+        <string>-l</string>
+        <string>/usr/local/bin/anklet</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/tmp/</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>AssociatedBundleIdentifiers</key>
+    <string>com.veertu.anklet</string>
+    <key>StandardErrorPath</key>
+    <string>${ANKA_ANKLET_PLIST_LOG_DIR}/anklet-plist.err.log</string>
+    <key>StandardOutPath</key>
+    <string>${ANKA_ANKLET_PLIST_LOG_DIR}/anklet-plist.out.log</string> 
+</dict>
+</plist>
+EOF
+ARCH=$([[ $(arch) == "arm64" ]] && echo "arm64" || echo "amd64")
+LATEST_VERSION=$(curl -sL https://api.github.com/repos/veertuinc/anklet/releases | jq -r '.[0].tag_name')
+curl -L -O https://github.com/veertuinc/anklet/releases/download/"${LATEST_VERSION}"/anklet_v"${LATEST_VERSION}"_darwin_"${ARCH}".zip
+unzip -o anklet_v"${LATEST_VERSION}"_darwin_"${ARCH}".zip
+chmod +x anklet_v"${LATEST_VERSION}"_darwin_"${ARCH}"
+cp anklet_v"${LATEST_VERSION}"_darwin_"${ARCH}" /usr/local/bin/anklet
+mkdir -p ~/.config/
+cd ~/.config/
+export GIT_SSH_COMMAND="ssh -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no"
+if [[ -d anklet ]]; then
+  pushd anklet
+    if [[ ! -d .git ]]; then
+      git init
+      git config core.sparseCheckout true
+      git remote add origin https://github.com/veertuinc/anklet.git
+      git sparse-checkout set plugins
+      git fetch origin main
+      git checkout main
+    fi
+  popd
+else
+  git clone --no-checkout --depth=1 --filter=blob:none https://github.com/veertuinc/anklet.git
+  pushd anklet
+    git reset -q -- \
+      plugins
+    git checkout-index -a -f
+  popd
+fi
+if [[ -n "${ANKA_EXECUTE_SCRIPT_CONFIG}" ]]; then
+  printf "%b" "${ANKA_EXECUTE_SCRIPT_CONFIG}" > ~/.config/anklet/config.yml
+else 
+  echo "WARNING: Be sure to create your ~/.config/anklet/config.yml before loading!"
+fi
+[[ $(whoami) == "ec2-user" ]] && sudo chown -R $AWS_INSTANCE_USER:staff ~/.config
+set +x
+echo "Anklet has been installed and loaded."
+echo "You can control it with the following commands:"
+echo "  sudo launchctl start com.veertu.anklet"
+echo "  sudo launchctl stop com.veertu.anklet"
+echo "  sudo launchctl unload -w /Library/LaunchDaemons/com.veertu.anklet.plist"
+echo "  sudo launchctl load -w /Library/LaunchDaemons/com.veertu.anklet.plist"
+set -x
+launchctl load -w /Library/LaunchDaemons/com.veertu.anklet.plist
+launchctl start com.veertu.anklet || true
+#!/usr/bin/env bash
+set -exo pipefail
+RUNNER_HOME="${RUNNER_HOME:-"$HOME/actions-runner"}"
+mkdir -p "${RUNNER_HOME}"
+cd "${RUNNER_HOME}"
+RUNNER_ARCH=${RUNNER_ARCH:-"$(uname -m)"}
+if [ "$RUNNER_ARCH" = "x86_64" ] || [ "$RUNNER_ARCH" = "x64" ]; then
+  RUNNER_ARCH="x64"
+fi
+CURL_CMD="$(curl -s -L https://github.com/actions/runner/releases/latest | grep "curl.*actions-runner-osx-${RUNNER_ARCH}.*.tar.gz" | head -1)"
+FULL_FILE_NAME="$(echo "$CURL_CMD" | cut -d/ -f9)"
+$CURL_CMD
+tar -xzf "$FULL_FILE_NAME" 1>/dev/null
+rm -f "$FULL_FILE_NAME"
+echo "runner successfully installed"
+#!/bin/bash
+set -exo pipefail
+echo ""
+echo "]] ANKA CLOUD CONNECT SCRIPT STARTED"
+[[ ! $EUID -eq 0 ]] && echo "RUN AS ROOT!" && exit 1
+export HOME="/Users/ec2-user/" # git config --global --add safe.directory /Users/ec2-user/aws-ec2-mac-amis fatal: $HOME not set
+export PATH="/opt/homebrew/bin:$PATH"
+export PATH="${PATH}:$(brew --prefix)/bin:$(brew --prefix)/sbin" # support new arm brew location
+export PATH="${PATH}:$(brew --prefix)/opt/openssl/bin" # support for OpenSSL and UAK
+SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
+cd $SCRIPT_DIR
+export CLOUD_CONNECT_JOINED_FILE=".cloud-connect-joined"
+[[ "$(du -sk /var/log/cloud-connect.log | awk '{print $1/1024}' | cut -d. -f1)" -gt 100 ]] && echo "" > /var/log/cloud-connect.log # empty log file so that it doesn't grow uncontrollably.
+echo "Waiting for networking..."
+while ! ping -c 1 -n github.com &> /dev/null; do sleep 1; done
+. ./_helpers.bash
+disjoin() {
+  echo "$(date) $(whoami) Received a signal to shutdown"
+  set -x
+  if [[ -f "${CLOUD_CONNECT_JOINED_FILE}" ]]; then # Only disjoin if cloud-connect joined us previously
+    rm -f /tmp/wait-fifo
+    /usr/local/bin/ankacluster disjoin &
+    rm -f "${CLOUD_CONNECT_JOINED_FILE}"
+    if [[ -n "${ANKA_CONTROLLER_ADDRESS}" ]]; then
+      ANKA_CONTROLLER_API_AUTHORIZATION_BEARER=""
+      ANKA_REGISTRY_API_AUTHORIZATION_BEARER=""
+      configure_uak
+      NODE_ID="$(do_curl -s ${ANKA_CONTROLLER_API_AUTH} "${ANKA_CONTROLLER_ADDRESS}/api/v1/node" | jq -r ".body | .[] | select(.node_name==\"$(hostname)\") | .node_id")"
+      do_curl -s ${ANKA_CONTROLLER_API_AUTH} -X DELETE "${ANKA_CONTROLLER_ADDRESS}/api/v1/node" -H "Content-Type: application/json" -d \"{\\\"node_id\\\": \\\"${NODE_ID}\\\"}\"
+    fi
+    wait $!
+  fi
+}
+# Grab the ENVS the user sets in user-data
+if [[ ! -e $CLOUD_CONNECT_PLIST_PATH ]]; then
+  mkdir -p $LAUNCH_LOCATION
+cat > $CLOUD_CONNECT_PLIST_PATH <<EOD
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>aws-ec2-mac-amis.cloud-connect</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/env</string>
+    <string>/Users/$AWS_INSTANCE_USER/aws-ec2-mac-amis/cloud-connect.bash</string>
+    <string>${ANKA_JOIN_ARGS}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/$AWS_INSTANCE_USER</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>StandardErrorPath</key>
+  <string>/var/log/cloud-connect.log</string>
+  <key>StandardOutPath</key>
+  <string>/var/log/cloud-connect.log</string>
+  <key>ExitTimeOut</key>
+  <string>300</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <string>com.veertu.anka</string>
+</dict>
+</plist>
+EOD
+  launchctl load -w $CLOUD_CONNECT_PLIST_PATH
+else # ==================================================================
+  
+  # https://aws.amazon.com/blogs/aws/amazon-ec2-instance-metadata-service-imdsv2-by-default/
+  IMDS_TOKEN="$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")"
+  [[ -n "${IMDS_TOKEN}" ]] || (echo "error: no IMDS token obtained from http://169.254.169.254/latest/api/token" && exit 1) 
+  echo "$(date) ($(whoami)): Attempting join..."
+  # Check if user-data exists
+  if [[ 
+    "$(curl -o /dev/null -s -w "%{http_code}" http://169.254.169.254/latest/user-data -H "X-aws-ec2-metadata-token: ${IMDS_TOKEN}")" != "200" || \
+    -z "$(curl -s http://169.254.169.254/latest/user-data -H "X-aws-ec2-metadata-token: ${IMDS_TOKEN}" | grep "ANKA_")" 
+  ]]; then
+    echo "Could not find any user-data for instance..."
+    disjoin || true
+    exit
+  fi
+  sudo sed -i '' "/anka.registry/d" /etc/hosts # Remove hosts modifications for automation (INTERNAL ONLY)  
+  # create user ENVs for this session
+  eval "$(curl -s http://169.254.169.254/latest/user-data -H "X-aws-ec2-metadata-token: ${IMDS_TOKEN}" | grep "ANKA_" | grep -v "^#")" # eval needed to handle quotes wrapping ARGS ENV
+  # pull latest scripts and restart script
+  if [[ -n "${ANKA_PULL_LATEST_CLOUD_CONNECT}" ]]; then
+    sudo chown ec2-user:staff /Users/ec2-user/aws-ec2-mac-amis/.git/FETCH_HEAD || true
+    git config --global --add safe.directory /Users/ec2-user/aws-ec2-mac-amis
+    git fetch
+    if [[ ! $(git rev-parse HEAD) == $(git rev-parse @{u}) ]]; then # Ensure we don't restart the script if there aren't any changes.
+      git pull
+      echo "restarting script now that changes have been made"
+      exit 1
+    fi
+  fi
+
+  # install latest anka CLI version
+  if ${ANKA_UPGRADE_CLI_TO_LATEST:-false}; then
+    FULL_FILE_NAME="$(curl -Ls -r 0-1 -o /dev/null -w %{url_effective} https://veertu.com/downloads/anka-virtualization-latest | cut -d/ -f5)"
+    if [[ ! -e ./$FULL_FILE_NAME ]]; then 
+      curl -S -L -o ./$FULL_FILE_NAME https://veertu.com/downloads/anka-virtualization-latest
+      sudo installer -pkg $FULL_FILE_NAME -tgt /
+    fi
+  fi
+  if [[ -n "${ANKA_UPGRADE_CLI_TO_VERSION}" ]]; then
+    FULL_FILE_NAME="Anka-${ANKA_UPGRADE_CLI_TO_VERSION}.pkg"
+    if [[ ! -e ./$FULL_FILE_NAME ]]; then 
+      curl -S -L -o ./$FULL_FILE_NAME https://downloads.veertu.com/anka/$FULL_FILE_NAME
+      sudo installer -pkg $FULL_FILE_NAME -tgt /
+    fi
+  fi
+  if ${ANKA_ROUTE_METADATA_TO_VMS:-false}; then
+    networksetup -setadditionalroutes Ethernet 169.254.169.254 255.255.255.255 $(sudo defaults read /Library/Preferences/SystemConfiguration/com.apple.vmnet.plist Shared_Net_Address)
+  fi
+  INSTANCE_ID="$(curl -s http://169.254.169.254/latest/meta-data/instance-id -H "X-aws-ec2-metadata-token: ${IMDS_TOKEN}")"
+  INSTANCE_PRIVATE_IP="$(curl -s http://169.254.169.254/latest/meta-data/local-ipv4 -H "X-aws-ec2-metadata-token: ${IMDS_TOKEN}")"
+  INSTANCE_PUBLIC_IP="$(curl -s http://169.254.169.254/latest/meta-data/public-ipv4 -H "X-aws-ec2-metadata-token: ${IMDS_TOKEN}")"
+  # IF the user wants to change the IP address for the registry domain name (if they want to use a second EC2 registry for better speed), handle setting the /etc/hosts
+  if [[ -n "${ANKA_REGISTRY_OVERRIDE_IP}" && -n "${ANKA_REGISTRY_OVERRIDE_DOMAIN}" ]]; then
+    modify_hosts $ANKA_REGISTRY_OVERRIDE_DOMAIN $ANKA_REGISTRY_OVERRIDE_IP
+  fi
+
+  # Handle license
+  anka license accept-eula 2>/dev/null || true
+  if [[ -n "${ANKA_LICENSE}" ]]; then # Activate license if present
+    anka license show
+    if ! anka --machine-readable license show | grep 'status": "valid"'; then
+      echo "Activating anka license..."
+      ANKA_LICENSE_ACTIVATE_STDOUT="$(anka license activate -f "${ANKA_LICENSE}" || true)"
+      echo "${ANKA_LICENSE_ACTIVATE_STDOUT}"
+    fi
+    anka license show
+  fi
+
+  # run one of the scripts
+  if [[ -n "${ANKA_EXECUTE_SCRIPT}" ]]; then
+    ./scripts/${ANKA_EXECUTE_SCRIPT} || true
+  fi
+
+  # Check if controller address is set, otherwise exit and don't start the cloud-connect service again
+  if [[ -z "${ANKA_CONTROLLER_ADDRESS}" ]]; then
+    echo "missing controller address, no need to run join" && exit
+  fi
+
+  # Certificate support
+  ANKA_CONTROLLER_API_CERTS="${ANKA_CONTROLLER_API_CERTS:-""}"
+  if [[ -z "${ANKA_CONTROLLER_API_CERTS}" && -n "${ANKA_CONTROLLER_API_CERT}" ]]; then
+    ANKA_CONTROLLER_API_CERTS="--cert ${ANKA_CONTROLLER_API_CERT}"
+    if [[ -n "${ANKA_CONTROLLER_API_KEY}" ]]; then
+      ANKA_CONTROLLER_API_CERTS="${ANKA_CONTROLLER_API_CERTS} --key ${ANKA_CONTROLLER_API_KEY}"
+    else
+      echo "missing controller cert key" && exit 2
+    fi
+    [[ -n "${ANKA_CONTROLLER_API_CA}" ]] && ANKA_CONTROLLER_API_CERTS="${ANKA_CONTROLLER_API_CERTS} --cacert ${ANKA_CONTROLLER_API_CA}"
+  fi
+  if [[ -n "${ANKA_CONTROLLER_API_CERTS}" ]]; then
+    ANKA_CONTROLLER_API_AUTH="${ANKA_CONTROLLER_API_CERTS}"
+    # Get registry URL
+    ANKA_CONTROLLER_CONFIG_REGISTRY_ADDRESS="$(do_curl -s ${ANKA_CONTROLLER_API_AUTH} ${ANKA_CONTROLLER_ADDRESS}/api/v1/status | jq -r '.body.registry_address')"
+  fi
+
+  ANKA_REGISTRY_API_CERTS="${ANKA_REGISTRY_API_CERTS:-""}"
+  if [[ -z "${ANKA_REGISTRY_API_CERTS}" && -n "${ANKA_REGISTRY_API_CERT}" ]]; then
+    ANKA_REGISTRY_API_CERTS="--cert ${ANKA_REGISTRY_API_CERT}"
+    if [[ -n "${ANKA_REGISTRY_API_KEY}" ]]; then
+      ANKA_REGISTRY_API_CERTS="${ANKA_REGISTRY_API_CERTS} --key ${ANKA_REGISTRY_API_KEY}"
+    else
+      echo "missing registry cert key" && exit 2
+    fi
+    [[ -n "${ANKA_REGISTRY_API_CA}" ]] && ANKA_REGISTRY_API_CERTS="${ANKA_REGISTRY_API_CERTS} --cacert ${ANKA_REGISTRY_API_CA}"
+  fi
+  if [[ -n "${ANKA_REGISTRY_API_CERTS}" ]]; then
+    ANKA_REGISTRY_API_AUTH="${ANKA_REGISTRY_API_CERTS}"
+  fi
+
+  # UAK support
+  configure_uak
+
+  # Always upgrade to the proper agent version first, to support drain-mode and other newer flags/options
+  CURRENT_CONTROLLER_VERSION="$(do_curl -s ${ANKA_CONTROLLER_API_AUTH} "${ANKA_CONTROLLER_ADDRESS}/api/v1/status" | jq -r '.body.version' | cut -d- -f1 | sed 's/\.//g')"
+  [[ "${CURRENT_CONTROLLER_VERSION}" == "null" ]] && { echo "error: unable to get controller version" && exit 1; }
+  if [[ "${CURRENT_CONTROLLER_VERSION}" -gt $(ankacluster --version | cut -d- -f1 | sed 's/\.//g') ]]; then
+    do_curl -O ${ANKA_CONTROLLER_API_AUTH} "${ANKA_CONTROLLER_ADDRESS}/pkg/${AGENT_PKG_NAME}"
+    installer -pkg ${AGENT_PKG_NAME} -tgt /
+  fi
+
+  # Join arguments
+  ANKA_JOIN_ARGS="${ANKA_JOIN_ARGS:-"$*"}" # used for older getting started script + enables overriding defaults from inside plist instead of user-data
+  if sudo ankacluster join --help | grep "node-id"; then # make sure we don't try to join with --node-id unless it's an available option for ankacluster
+    [[ ! "${ANKA_JOIN_ARGS}" =~ "--node-id" ]] && ANKA_JOIN_ARGS="${ANKA_JOIN_ARGS} --node-id ${INSTANCE_ID}"
+  fi
+  HARDWARE_TYPE="$(system_profiler SPHardwareDataType | grep 'Hardware UUID' | awk '{print $NF}')"
+  # removed in 13.0.1/3.2.0 as not having enough space for the VMs to use can be a problem
+  # [[ ! "${ANKA_JOIN_ARGS}" =~ "--reserve-space" ]] && ANKA_JOIN_ARGS="${ANKA_JOIN_ARGS} --reserve-space $(df -H | grep /dev/ | head -1 | awk '{print $4}')B"
+  ${ANKA_USE_PUBLIC_IP:-false} && INSTANCE_IP="${INSTANCE_PUBLIC_IP}" || INSTANCE_IP="${INSTANCE_PRIVATE_IP}"
+  [[ ! "${ANKA_JOIN_ARGS}" =~ "--host" ]] && ANKA_JOIN_ARGS="${ANKA_JOIN_ARGS} --host ${INSTANCE_IP}"
+
+  # check if certs are even needed; throw error if user didn't include them
+  if [[ "$(do_curl -s "${ANKA_CONTROLLER_ADDRESS}/api/v1/status" | jq '.message')" == "Authentication Required" ]]; then
+    if [[ -z "${ANKA_CONTROLLER_API_CERTS}" && -z "${ANKA_CONTROLLER_API_AUTHORIZATION_BEARER}" ]]; then
+      echo "missing controller certs or uak" && exit 2
+    fi
+  fi
+  if [[ "$(do_curl -s "${ANKA_CONTROLLER_CONFIG_REGISTRY_ADDRESS}/registry/status" | jq '.message')" == "Authentication Required" ]]; then
+    if [[ -z "${ANKA_REGISTRY_API_CERTS}" && -z "${ANKA_REGISTRY_API_AUTHORIZATION_BEARER}" ]]; then
+      echo "missing registry certs or uak" && exit 2
+    fi
+  fi
+
+  # Post the fulfillment ID to the centralized logs
+  if [[ -n "${ANKA_LICENSE_ACTIVATE_STDOUT}" ]]; then
+    do_curl ${ANKA_REGISTRY_API_AUTH} -v "${ANKA_CONTROLLER_CONFIG_REGISTRY_ADDRESS}/log" -d "{\"machine_name\": \"${INSTANCE_ID} | ${HARDWARE_TYPE}\", \"service\": \"AWS Cloud Connect Service\", \"host\": \"\", \"content\": \"${ANKA_LICENSE_ACTIVATE_STDOUT}\"}"
+  fi
+
+  /usr/local/bin/ankacluster disjoin || true
+
+  ${ANKA_DRAINED_ON_JOIN:-false} && ANKA_JOIN_ARGS="${ANKA_JOIN_ARGS} --drain-mode"
+  
+  if [[ -n "${ANKA_PULL_TEMPLATES_REGEX}" ]]; then
+    TEMPLATES_TO_PULL=()
+    TEMPLATES_TO_PULL+=($(do_curl -s ${ANKA_REGISTRY_API_AUTH} "${ANKA_CONTROLLER_CONFIG_REGISTRY_ADDRESS}/registry/vm" | jq -r '.body[] | keys[]' | grep -E "${ANKA_PULL_TEMPLATES_REGEX}" || true))
+    TEMPLATES_TO_PULL+=($(do_curl -s ${ANKA_REGISTRY_API_AUTH} "${ANKA_CONTROLLER_CONFIG_REGISTRY_ADDRESS}/registry/vm" | jq -r '.body[] | values[]' | grep -E "${ANKA_PULL_TEMPLATES_REGEX}" || true))
+    echo "${TEMPLATES_TO_PULL[@]}"
+    if ${ANKA_PULL_TEMPLATES_REGEX_DISTRIBUTE:-false}; then
+        /usr/local/bin/ankacluster join ${ANKA_CONTROLLER_ADDRESS} ${ANKA_JOIN_ARGS}
+    fi
+    for TEMPLATE_NAME in "${TEMPLATES_TO_PULL[@]}"; do
+      if ${ANKA_PULL_TEMPLATES_REGEX_DISTRIBUTE:-false}; then
+        TEMPLATE_ID=$(do_curl -s ${ANKA_CONTROLLER_API_AUTH} "${ANKA_CONTROLLER_ADDRESS}/api/v1/registry/vm" | jq -r ".body[] | select(.name == \"$TEMPLATE_NAME\") | .id" || true)
+        DISTRIBUTION_ID="$(do_curl -X POST -s ${ANKA_CONTROLLER_API_AUTH} "${ANKA_CONTROLLER_ADDRESS}/api/v1/registry/vm/distribute" -d "{\"template_id\": \"${TEMPLATE_ID}\", \"node_ids\": [\"${INSTANCE_ID}\"]}" | jq -r '.body.request_id' || true)"
+        sleep 2
+        if [[ $(do_curl -s ${ANKA_CONTROLLER_API_AUTH} "${ANKA_CONTROLLER_ADDRESS}/api/v1/registry/vm/distribute?id=${DISTRIBUTION_ID}" | jq -r ".body.distribute_status[\"${INSTANCE_ID}\"] | .status") == "null" ]]; then
+          echo "Distribution failed; unable to get status of distribution"
+          exit 1
+        fi
+        while [[ "$(do_curl -s ${ANKA_CONTROLLER_API_AUTH} "${ANKA_CONTROLLER_ADDRESS}/api/v1/registry/vm/distribute?id=${DISTRIBUTION_ID}" | jq -r ".body.distribute_status[\"${INSTANCE_ID}\"] | .status")" != "true" ]]; do
+          sleep 10
+        done
+      else
+        anka --debug registry -r "${ANKA_CONTROLLER_CONFIG_REGISTRY_ADDRESS}" pull "${TEMPLATE}"
+      fi
+    done
+    if ${ANKA_PULL_TEMPLATES_REGEX_DISTRIBUTE:-false}; then
+      do_curl -X POST ${ANKA_CONTROLLER_API_AUTH} "${ANKA_CONTROLLER_ADDRESS}/api/v1/node/config" -d "{\"node_id\": \"${INSTANCE_ID}\", \"drain_mode\": false}"
+    fi
+  fi
+  sleep 10 # AWS instances, on first start, and even with functional networking (we ping github.com above), will have 169.254.169.254 assigned to the default interface and since joining happens very early in the startup process, that'll be what is assigned in the controller and cause problems.
+
+  if ! ${ANKA_PULL_TEMPLATES_REGEX_DISTRIBUTE:-false}; then
+    /usr/local/bin/ankacluster join ${ANKA_CONTROLLER_ADDRESS} ${ANKA_JOIN_ARGS}
+  fi
+  # Do a quick check to see if there was a problem post-start
+  sleep 3
+  ankacluster status
+  tail -50 /var/log/veertu/anka_agent.ERROR || true
+  [[ -n "$(ankacluster status | grep "not running" || true)" ]] && exit 1
+  touch "${CLOUD_CONNECT_JOINED_FILE}" # create file that indicates whether cloud-connect joined to the controller or not using userdata so that we don't disjoin manually joined users.
+  trap disjoin 0 # Disjoin after we joined properly to avoid unloading prematurely
+  set +x
+  echo "Joined and now we'll stay alive and wait for a shutdown signal..."
+  mkfifo /tmp/wait-fifo; read < /tmp/wait-fifo
+fi
+#!/bin/bash
+set -exo pipefail
+[[ ! $EUID -eq 0 ]] && echo "RUN AS ROOT!" && exit 1
+SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
+cd $SCRIPT_DIR
+. ./_helpers.bash
+fin() {
+  echo "finished" > /tmp/resize-disk.status
+}
+trap fin EXIT
+echo "running" > /tmp/resize-disk.status
+if [[ ! -e "${RESIZE_DISK_PLIST_PATH}" ]]; then
+cat > "${RESIZE_DISK_PLIST_PATH}" <<EOD
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>aws-ec2-mac-amis-resize-disk</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/bin/env</string>
+		<string>bash</string>
+		<string>-c</string>
+		<string>/Users/${AWS_INSTANCE_USER:-"ec2-user"}/aws-ec2-mac-amis/resize-disk.bash</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>WorkingDirectory</key>
+	<string>/Users/${AWS_INSTANCE_USER:-"ec2-user"}</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/resize-disk.log</string>
+	<key>StandardOutPath</key>
+	<string>/var/log/resize-disk.log</string>
+</dict>
+</plist>
+EOD
+launchctl load -w "${RESIZE_DISK_PLIST_PATH}"
+else
+  # Modify the disk
+  PDISK=$(diskutil list physical external | head -n1 | cut -d" " -f1)
+  APFSCONT=$(diskutil list physical external | grep "Apple_APFS" | tr -s " " | cut -d" " -f8)
+  echo "y" | diskutil repairDisk $PDISK
+  diskutil apfs resizeContainer $APFSCONT 0
+fi
+#!/bin/bash
+set -exo pipefail
+unset HISTFILE
+SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
+cd $SCRIPT_DIR
+. ./_helpers.bash
+
+GETTING_STARTED_LOCATION="$HOME/getting-started"
+# POPULATE .zshrc
+## In 15.5 AMIs, amazon is changing .zshrc and chowning it to root... Fix that...
+sudo chown $AWS_INSTANCE_USER:staff $HOME/.zshrc
+[[ -z "$(grep "alias ll" $HOME/.zshrc)" ]] && echo "" >> $HOME/.zshrc && echo "alias ll=\"ls -laht\"" >> $HOME/.zshrc
+source ~/.zshrc || true
+# Ensure the query tool exists ; AWS has deprecated it
+# [[ ! -e "/usr/local/bin/ec2-metadata" ]] && curl http://s3.amazonaws.com/ec2metadata/ec2-metadata -o /usr/local/bin/ec2-metadata && chmod +x /usr/local/bin/ec2-metadata
+
+[[ -f "./${AMI_MACOS_TARGET_VERSION}.bash" ]] && ./"${AMI_MACOS_TARGET_VERSION}".bash
+
+# Install resize disk plist
+[[ ! -e "${RESIZE_DISK_PLIST_PATH}" ]] && sudo -E bash -c "pwd; ./resize-disk.bash"
+
+# Install Anka
+brew install jq # used for cloud-connect api parsing
+pushd "${HOME}"
+  rm -rf getting-started
+  git clone https://github.com/veertuinc/getting-started.git
+  cd getting-started
+  ANKA_LICENSE=${ANKA_LICENSE:-""}
+  [[ -n "${ANKA_TARGET_VERSION}" ]] && export ANKA_VIRTUALIZATION_PACKAGE="Anka-${ANKA_TARGET_VERSION}.pkg"
+  ./install-anka-virtualization-on-mac.bash
+popd
+
+# Disable indexing volumes
+sudo defaults write ~/.Spotlight-V100/VolumeConfiguration.plist Exclusions -array "/Volumes" || true
+sudo defaults write ~/.Spotlight-V100/VolumeConfiguration.plist Exclusions -array "/Network" || true
+sudo killall mds || true
+sleep 60
+sudo mdutil -a -i off / || true
+sudo mdutil -a -i off || true
+sudo launchctl unload -w /System/Library/LaunchDaemons/com.apple.metadata.mds.plist || true
+sudo rm -rf /.Spotlight-V100/*
+rm -rf ~/Library/Metadata/CoreSpotlight/ || true
+killall -KILL Spotlight spotlightd mds || true
+sudo rm -rf /System/Volums/Data/.Spotlight-V100 || true
+
+# Enable VNC
+## Disabled as it now throws a warning and doesn't work.
+## Screen recording might be disabled. Screen Sharing or Remote Management must be enabled from System Preferences or via MDM.
+## Screen control might be disabled. Screen Sharing or Remote Management must be enabled from System Preferences or via MDM.
+# sudo defaults write /var/db/launchd.db/com.apple.launchd/overrides.plist com.apple.screensharing -dict Disabled -bool false
+# sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist
+# old legacy ----
+# pushd /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/
+# sudo ./kickstart -configure -allowAccessFor -specifiedUsers
+# sudo ./kickstart -configure -allowAccessFor -allUsers -privs -all
+# sudo ./kickstart -activate
+# popd
+
+# Sleep settings ; MAY BE USELESS AS AMIS DON'T SAVE NVRAM SETTINGS
+sudo systemsetup -setsleep Never
+sudo systemsetup -setcomputersleep Off
+systemsetup -setcomputersleep Off || true
+sudo pmset -a standby 0
+sudo pmset -a disksleep 0
+sudo pmset -a hibernatemode 0
+defaults write com.apple.screensaver idleTime 0
+
+# Required to create necessary folders | No such file or directory: '/var/root/Library/Application Support/Veertu/Anka/img_lib/' from agent
+anka create test && anka delete --yes test
+sudo anka create test && sudo anka delete --yes test
+
+# SSH will break with Broken pipe when doing anka create
+sudo cat << EOF | sudo tee /etc/ssh/sshd_config.d/051-anka.conf
+ClientAliveInterval 900
+ClientAliveCountMax 220
+EOF
+
+# syslog spam com.apple.xpc.launchd[1] (com.apple.wifi.WiFiAgent): Service only ran for 0 seconds. Pushing respawn out by 10 seconds.
+launchctl unload -w /System/Library/LaunchAgents/com.apple.wifi.WiFiAgent.plist || true
+
+# Performance related changes / DISABLED AS OF 2.5.5 due to it freezing anka create
+# anka config block_nocache 0
+# sudo anka config block_nocache 0
+
+# Disable sleep and screensaver so we don't need to disable "Require password after sleep or screensaver begins"
+if ! grep -q DisableScreenSaver /usr/local/aws/ec2-macos-init/init.toml; then
+sudo cat << EOF | sudo tee -a /usr/local/aws/ec2-macos-init/init.toml
+[[Module]]
+    Name = "DisableScreenSaver"
+    PriorityGroup = 4
+    RunPerBoot = true # Run every boot
+    FatalOnError = false # Best effort, don't fatal on error
+    [Module.Command]
+        Cmd = ["/bin/zsh", "-c", 'defaults write com.apple.screensaver idleTime 0']
+EOF
+fi
+if ! grep -q DisableSleep /usr/local/aws/ec2-macos-init/init.toml; then
+sudo cat << EOF | sudo tee -a /usr/local/aws/ec2-macos-init/init.toml
+[[Module]]
+    Name = "DisableSleep"
+    PriorityGroup = 4
+    RunPerBoot = true # Run every boot
+    FatalOnError = false # Best effort, don't fatal on error
+    [Module.Command]
+        Cmd = ["/bin/zsh", "-c", 'sudo systemsetup -setsleep Never']
+EOF
+fi
+unset HISTFILE
+
+# Create plist for cloud connect # Should be last!
+[[ ! -e $CLOUD_CONNECT_PLIST_PATH ]] && sudo -E bash -c "./cloud-connect.bash"
+
+sudo chown -R $AWS_INSTANCE_USER:staff ~/aws-ec2-mac-amis
+# error: cannot open '.git/FETCH_HEAD': Permission denied
+sudo chown -R $AWS_INSTANCE_USER:staff ~/aws-ec2-mac-amis/.git
+
+brew install openssl # needed for UAK support in cloud-connect
+
+# Increase buffer sizes for faster image transfer
+sudo anka config recv_buffer_size 16777216
+sudo anka config send_buffer_size 16777216
+anka config recv_buffer_size 16777216
+anka config send_buffer_size 16777216
+
+echo "done" > ~/prep
+unset HISTFILE
